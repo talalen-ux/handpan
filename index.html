@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Air handpan</title>
-<meta name="claude:search" content="A camera-played virtual instrument: move your hands over glowing note circles on a webcam view to play handpan, guitar, hand drum, kalimba, pad or bell sounds, with optional backing music.">
+<meta name="claude:search" content="A camera-played virtual instrument: point your index fingertips at glowing note circles on a webcam view to play handpan, guitar, hand drum, kalimba, pad or bell sounds, with optional backing music.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;600;700&display=swap" rel="stylesheet">
 <style>
 :root{--bg:#0d1012;--ink:#eef2f0;--steel:#9fb3b8;--glow:#ffb347}
-*{box-sizing:border-box}
+*{box-sizing:border-box}[hidden]{display:none!important}
 body{margin:0;background:radial-gradient(circle at 50% 40%,#1c2428,#0d1012 70%);color:var(--ink);font:16px/1.5 Outfit,system-ui,sans-serif;min-height:100vh;display:flex;flex-direction:column;align-items:center}
 header{width:100%;max-width:1100px;padding:16px;display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between}
 h1{margin:0;font-size:clamp(28px,4vw,44px);line-height:1.05}
@@ -18,7 +18,7 @@ button,select{font:inherit;font-size:16px;min-height:44px;padding:0 18px;border-
 button.go{background:var(--glow);color:#1a1206;border:0;font-weight:700}
 label{display:flex;gap:8px;align-items:center;font-size:14px;color:var(--steel)}
 input[type=range]{width:120px}
-#stage{position:relative;width:min(96vw,1000px);aspect-ratio:4/3;border-radius:24px;overflow:hidden;background:#000;box-shadow:0 20px 60px #0008}
+#stage{position:relative;width:min(96vw,1100px,calc((100vh - 170px)*4/3));aspect-ratio:4/3;border-radius:24px;overflow:hidden;background:#000;box-shadow:0 20px 60px #0008}
 video,canvas{position:absolute;inset:0;width:100%;height:100%}
 video{transform:scaleX(-1);object-fit:cover;opacity:.55}
 #hint{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:24px;color:var(--steel);pointer-events:none}
@@ -35,7 +35,8 @@ footer{max-width:1000px;padding:16px;color:var(--steel);font-size:14px;text-alig
     <button class="go" id="start">Start camera</button>
     <label>Sound <select id="inst"></select></label>
     <select id="scale" aria-label="Scale"></select>
-    <label>Sensitivity <input type="range" id="sens" min="1" max="10" value="6"></label>
+    <label>Play with <select id="mode"><option value="finger">Index fingertip</option><option value="motion">Any movement</option></select></label>
+    <label id="sensL" hidden>Sensitivity <input type="range" id="sens" min="1" max="10" value="6"></label>
     <label><input type="checkbox" id="showCam" checked> Show camera</label>
   </div>
   <div class="controls bgrow">
@@ -54,9 +55,9 @@ footer{max-width:1000px;padding:16px;color:var(--steel);font-size:14px;text-alig
 <div id="stage">
   <video id="vid" playsinline muted></video>
   <canvas id="cv"></canvas>
-  <div id="hint"><div><b>Wave your hands over the notes</b>Press "Start camera" and allow webcam access. You can also tap the notes.</div></div>
+  <div id="hint"><div><b>Point at the notes</b>Press "Start camera" and allow webcam access. Only your index fingertips play: touch a circle with one to strike it. You can also tap the notes.</div></div>
 </div>
-<footer>Each circle is a note. Move a hand through it to strike it. The centre is the deep "ding". Works best with a still background and decent light.</footer>
+<footer><span id="status">Each circle is a note. Move an index fingertip into one to strike it, then out and back in to strike again. The centre is the deep "ding".</span></footer>
 <script>
 {
 const SCALES={
@@ -83,9 +84,9 @@ function layout(){
   const notes=SCALES[sel.value];
   // ding in centre, 8 tone fields around an ellipse
   zones=notes.map((n,i)=>{
-    if(i===0)return{n,x:.5,y:.55,r:.13};
+    if(i===0)return{n,x:.5,y:.5,r:.17};
     const a=-Math.PI/2+(i-1)*(2*Math.PI/8)+Math.PI/8;
-    return{n,x:.5+.34*Math.cos(a),y:.55+.4*Math.sin(a)*.95,r:.085};
+    return{n,x:.5+.37*Math.cos(a),y:.5+.37*Math.sin(a),r:.12};
   }).map(z=>({...z,f:freq(z.n),hit:0,last:0,level:0}));
 }
 
@@ -266,6 +267,41 @@ function analyse(){
   prev=cur;
 }
 
+// ---------- index fingertip tracking (MediaPipe Hand Landmarker) ----------
+let hands=null,lastVT=-1,tips=[],inside=new Map();
+async function loadHands(){
+  const {FilesetResolver,HandLandmarker}=await import('./mp/vision_bundle.mjs');
+  const fs=await FilesetResolver.forVisionTasks('./mp/wasm');
+  const opts=d=>({baseOptions:{modelAssetPath:'./mp/hand_landmarker.task',delegate:d},runningMode:'VIDEO',numHands:2,
+    minHandDetectionConfidence:.5,minHandPresenceConfidence:.5,minTrackingConfidence:.5});
+  try{hands=await HandLandmarker.createFromOptions(fs,opts('GPU'))}
+  catch(e){hands=await HandLandmarker.createFromOptions(fs,opts('CPU'))}
+}
+// zone hit test in stage-width units (circles are round on screen, stage is 4:3)
+const within=(z,px,py,grow=1)=>{const rr=z.r*.75*grow,dy=(py-z.y)*.75;return (px-z.x)**2+dy**2<rr*rr};
+const zoneAt=(px,py)=>zones.find(z=>within(z,px,py))||null;
+function trackFingers(){
+  if(!hands||!running||vid.readyState<2||vid.currentTime===lastVT)return;
+  lastVT=vid.currentTime;
+  const res=hands.detectForVideo(vid,performance.now());
+  const now=performance.now(),seen=new Set();
+  tips=(res.landmarks||[]).map((lm,h)=>{
+    const t=lm[8],key=(res.handedness?.[h]?.[0]?.categoryName)||('h'+h);
+    const x=1-t.x,y=t.y;seen.add(key);
+    const prevTip=inside.get(key)||{zone:null,x,y,t:now};
+    // speed in stage widths per second, used for loudness
+    const sp=Math.hypot(x-prevTip.x,(y-prevTip.y)*.75)/Math.max(.016,(now-prevTip.t)/1000);
+    let zone=prevTip.zone;
+    // hysteresis: leave a circle only once clearly outside it, so jitter at the edge doesn't re-strike
+    if(zone&&!within(zone,x,y,1.15))zone=null;
+    const z=zoneAt(x,y);
+    if(z&&z!==zone){zone=z;if(now-z.last>120)strike(z,Math.min(1,.45+sp*.6))}
+    inside.set(key,{zone,x,y,t:now});
+    return{x,y,on:!!zone};
+  });
+  for(const k of [...inside.keys()])if(!seen.has(k))inside.delete(k);
+}
+
 function draw(){
   const w=cv.width,h=cv.height,s=Math.min(w,h);
   ctx.clearRect(0,0,w,h);
@@ -285,16 +321,37 @@ function draw(){
     ctx.fillStyle='#fff';ctx.font=`600 ${Math.round(s*.035)}px Outfit,sans-serif`;
     ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText(z.n,x,y);
   }
+  for(const t of tips){
+    ctx.beginPath();ctx.arc(t.x*w,t.y*h,(t.on?14:10)*devicePixelRatio,0,Math.PI*2);
+    ctx.fillStyle=t.on?'#ffb347':'rgba(255,255,255,.9)';ctx.fill();
+    ctx.lineWidth=3*devicePixelRatio;ctx.strokeStyle='#1a1206';ctx.stroke();
+  }
 }
 
-function loop(){analyse();draw();requestAnimationFrame(loop)}
+const mode=()=>hands&&$('mode').value==='finger'?'finger':'motion';
+function loop(){
+  if(mode()==='finger')trackFingers();else{tips=[];analyse()}
+  draw();requestAnimationFrame(loop);
+}
+function syncMode(){$('sensL').hidden=mode()==='finger';prev=null}
+$('mode').onchange=()=>{
+  if($('mode').value==='finger'&&!hands){$('mode').value='motion';$('status').textContent='Fingertip tracking is not available here, so any movement plays.'}
+  syncMode();
+};
 
 $('start').onclick=async()=>{
   initAudio();ac.resume();
   try{
     const stream=await navigator.mediaDevices.getUserMedia({video:{width:640,height:480,facingMode:'user'},audio:false});
     vid.srcObject=stream;await vid.play();running=true;
-    $('hint').style.display='none';$('start').textContent='Camera on';$('start').disabled=true;
+    $('hint').style.display='none';$('start').textContent='Loading hand tracking…';$('start').disabled=true;
+    try{await loadHands();$('start').textContent='Camera on'}
+    catch(err){
+      console.warn('Hand tracking failed to load',err);
+      $('mode').value='motion';$('start').textContent='Camera on';
+      $('status').textContent='Fingertip tracking could not load (open the page over https), so any movement in a circle plays instead.';
+    }
+    syncMode();
   }catch(e){
     $('hint').innerHTML='<div><b>Camera not available</b>'+(e&&e.name==='NotAllowedError'?'Permission was denied. Allow the camera in your browser and try again.':'Open this page over https or localhost, in a browser with a webcam.')+' You can still tap the notes.</div>';
   }
@@ -303,7 +360,7 @@ sel.onchange=()=>{layout();if(ac&&$('bg').value==='drone')applyBg()};
 $('showCam').onchange=e=>vid.style.opacity=e.target.checked?.55:0;
 cv.addEventListener('pointerdown',e=>{
   const r=cv.getBoundingClientRect(),px=(e.clientX-r.left)/r.width,py=(e.clientY-r.top)/r.height;
-  for(const z of zones){const rr=z.r*.75,dy=(py-z.y)*r.height/r.width;if((px-z.x)**2+dy**2<rr*rr){strike(z);break}}
+  const z=zoneAt(px,py);if(z)strike(z);
 });
 layout();loop();
 }
