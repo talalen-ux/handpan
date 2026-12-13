@@ -19,19 +19,31 @@ You can also click or tap the circles.
 
 ## Autotune your voice
 
-Click **Autotune mic** and allow the microphone, then sing. Your voice comes out snapped to the nearest note of the scale you've picked, so it always fits the handpan and the backing music.
+Click **Autotune mic**, allow the microphone, and sing a line. When you pause, the page plays your line back, tuned to the scale you've picked. Set **Hear it** to *Live, while singing* to hear yourself as you sing instead.
 
-- **Retune:** all the way to *T-Pain* snaps instantly, for the hard, robotic effect. Slide toward *Natural* for gentler, slower correction.
-- **Voice volume:** how loud your tuned voice plays.
-- The readout shows the note you're singing, how far off it is in cents, and the note it's being corrected to.
+**Vocal style** picks a production recipe. These copy the sound of the style, not anyone's actual voice.
 
-Use headphones, or the speakers will feed back into the mic.
+| Style | What it does |
+|---|---|
+| Hard tune (T-Pain style) | Instant snap to the note: the robotic effect |
+| Moody R&B (Drake style) | Softer tuning, dark tone, doubled vocal, long echo and big reverb |
+| Melodic rap (Lil Wayne / Future style) | Near-hard tuning, gritty saturation, quick echo, quiet octave below |
+| Stacked harmonies (Bon Iver style) | Third and fifth above plus an octave below, all in key |
+| Pop polish | Gentle tuning with a light double |
+| Gospel octaves | Octave above and below |
+| Deep voice / Chipmunk | Shifts you down or up |
+| Old telephone | Narrow, crunchy phone sound |
+| Clean | Tuning only |
+
+**Retune** fine-tunes how hard the correction snaps. The readout shows the note you're singing, how far off it is in cents, and the note it's corrected to.
+
+Use headphones in live mode, or the speakers will feed back into the mic.
 
 ## How it works
 
 Fingertip mode runs Google's MediaPipe Hand Landmarker in the browser and follows landmark 8, the index fingertip, of up to two hands. A note plays when a fingertip enters its circle, louder the faster it arrives. The model and library are bundled in `mp/`, so nothing is fetched from other servers. Hand tracking needs the page served over https or localhost; opened as a plain file, it falls back to *Any movement* mode.
 
-Autotune detects your pitch with the YIN algorithm, picks the nearest note in the current scale, and shifts your voice there with a delay-line pitch shifter, all in an AudioWorklet.
+Autotune detects your pitch with the YIN algorithm, picks the nearest note in the current scale, and shifts up to four voices (lead plus harmonies at scale steps or octaves) with delay-line pitch shifters in an AudioWorklet. Echo, reverb, filters and saturation come after that.
 
 All instrument sounds are synthesized live with the Web Audio API, with no audio files.
 

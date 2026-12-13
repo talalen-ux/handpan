@@ -23,7 +23,7 @@ video,canvas{position:absolute;inset:0;width:100%;height:100%}
 video{transform:scaleX(-1);object-fit:cover;opacity:.55}
 #hint{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:24px;color:var(--steel);pointer-events:none}
 #hint b{display:block;color:var(--ink);font-size:22px;margin-bottom:6px}
-.bgrow{width:100%}#tunerOut{font-weight:600;color:var(--glow);min-width:9em}.lo{font-size:13px}
+.bgrow{width:100%}#tunerState{font-size:14px;color:var(--ink)}#tunerOut{font-weight:600;color:var(--glow);min-width:9em}.lo{font-size:13px}
 #mic[aria-pressed=true]{background:#c8324a;border-color:#c8324a}#bgname{font-size:14px;color:var(--glow)}
 footer{max-width:1000px;padding:16px;color:var(--steel);font-size:14px;text-align:center}
 :focus-visible{outline:3px solid var(--glow);outline-offset:2px}
@@ -54,8 +54,11 @@ footer{max-width:1000px;padding:16px;color:var(--steel);font-size:14px;text-alig
   </div>
   <div class="controls bgrow">
     <button id="mic" aria-pressed="false">Autotune mic</button>
-    <label>Retune <span class="lo">Natural</span><input type="range" id="retune" min="0" max="100" value="100"><span class="lo">T-Pain</span></label>
+    <label>Vocal style <select id="vstyle"></select></label>
+    <label>Retune <span class="lo">Natural</span><input type="range" id="retune" min="0" max="100" value="100"><span class="lo">Hard</span></label>
+    <label>Hear it <select id="vmode"><option value="phrase">After I pause</option><option value="live">Live, while singing</option></select></label>
     <label>Voice volume <input type="range" id="vvol" min="0" max="150" value="100"></label>
+    <span id="tunerState" aria-live="polite"></span>
     <span id="tunerOut" aria-live="polite"></span>
   </div>
 </header>
@@ -97,7 +100,7 @@ function layout(){
   }).map(z=>({...z,f:freq(z.n),hit:0,last:0,level:0}));
 }
 
-let bgGain=null,bgTimer=null,bgNodes=[],bgAudio=null,bgSrc=null,step=0,nextT=0;
+let revIn=null,bgGain=null,bgTimer=null,bgNodes=[],bgAudio=null,bgSrc=null,step=0,nextT=0;
 
 function initAudio(){
   if(ac)return;
@@ -108,7 +111,7 @@ function initAudio(){
   // simple reverb
   const len=ac.sampleRate*2.2,buf=ac.createBuffer(2,len,ac.sampleRate);
   for(let c=0;c<2;c++){const d=buf.getChannelData(c);for(let i=0;i<len;i++)d[i]=(Math.random()*2-1)*(1-i/len)**3}
-  const rev=ac.createConvolver();rev.buffer=buf;
+  const rev=ac.createConvolver();rev.buffer=buf;revIn=rev;
   const wet=ac.createGain();wet.gain.value=.35;
   master.connect(comp);master.connect(rev);rev.connect(wet);wet.connect(comp);
   bgGain.connect(comp);bgGain.connect(rev);comp.connect(ac.destination);
@@ -274,17 +277,22 @@ function analyse(){
   prev=cur;
 }
 
-// ---------- voice autotune (mic -> pitch detect -> snap to scale -> pitch shift) ----------
+// ---------- voice autotune (mic -> pitch detect -> snap to scale -> up to 4 shifted voices) ----------
 const TUNER=`
+const NV=4;
 class Tuner extends AudioWorkletProcessor{
   constructor(){super();
     this.N=2048;this.buf=new Float32Array(this.N);this.w=0;this.hop=0;
     this.D=8192;this.dl=new Float32Array(this.D);this.di=0;
-    this.win=Math.round(sampleRate*.035);this.ph=0;
-    this.ratio=1;this.target=1;this.speed=.5;this.pcs=[2,9,10,0,4,5,7];this.on=true;
-    this.port.onmessage=e=>Object.assign(this,e.data);
+    this.win=Math.round(sampleRate*.035);
+    this.f=0;this.speed=1;this.pcs=[2,9,10,0,4,5,7];
+    // each voice: scale steps from the snapped note, extra semitones, level
+    this.voices=[{steps:0,semi:0,level:1}];
+    this.v=Array.from({length:NV},()=>({ratio:1,ph:0}));
+    this.mode='phrase';this.hold=false;this.speaking=false;this.quiet=0;this.rec=[];this.pre=[];this.len=0;this.pause=.7;
+    this.port.onmessage=e=>{const d=e.data;if(d.reset){this.rec=[];this.pre=[];this.len=0;this.speaking=false;this.quiet=0;this.hold=false}Object.assign(this,d)};
   }
-  yin(){ // returns frequency or 0
+  yin(){
     const N=this.N,W=N/2,b=this.buf,o=this.w,d=new Float32Array(W);
     const x=i=>b[(o+i)%N];
     const minL=Math.floor(sampleRate/1000),maxL=Math.min(W-1,Math.floor(sampleRate/70));
@@ -295,58 +303,136 @@ class Tuner extends AudioWorkletProcessor{
       const a=d[t-1],c=d[t+1],den=a+c-2*d[t],sh=den?(a-c)/(2*den):0;return sampleRate/(t+sh)}
     return 0;
   }
-  snap(f){
-    const m=69+12*Math.log2(f/440);let best=0,bd=99;
-    for(let k=Math.floor(m)-12;k<=Math.ceil(m)+12;k++)
-      if(this.pcs.includes(((k%12)+12)%12)&&Math.abs(k-m)<bd){bd=Math.abs(k-m);best=k}
-    return {m,best,f:440*2**((best-69)/12)};
-  }
   process(ins,outs){
-    const inp=ins[0]&&ins[0][0],out=outs[0][0];if(!out)return true;
-    if(!inp){out.fill(0);return true}
-    for(let i=0;i<inp.length;i++){this.buf[this.w]=inp[i];this.w=(this.w+1)%this.N}
-    this.hop+=inp.length;
-    if(this.hop>=512){this.hop=0;const f=this.yin();
-      if(f){const s=this.snap(f);this.target=s.f/f;this.port.postMessage({f,m:s.m,best:s.best})}
-      else{this.target=1;this.port.postMessage({f:0})}}
-    const k=.0005+this.speed**3*.05, W=this.win;
-    for(let i=0;i<inp.length;i++){
-      this.ratio+=((this.on?this.target:1)-this.ratio)*k;
+    const inp=ins[0]&&ins[0][0],out=outs[0];if(!out||!out[0])return true;
+    const L=out[0].length;
+    if(!inp){for(const c of out)c.fill(0);return true}
+    for(let i=0;i<L;i++){this.buf[this.w]=inp[i];this.w=(this.w+1)%this.N}
+    this.hop+=L;
+    if(this.hop>=512){this.hop=0;this.f=this.yin();
+      if(this.f){
+        const m=69+12*Math.log2(this.f/440),notes=[];
+        for(let k=24;k<=108;k++)if(this.pcs.includes(k%12))notes.push(k);
+        let bi=0;for(let i=1;i<notes.length;i++)if(Math.abs(notes[i]-m)<Math.abs(notes[bi]-m))bi=i;
+        this.tg=this.voices.map(v=>{const n=notes[Math.max(0,Math.min(notes.length-1,bi+v.steps))]+v.semi;return 440*2**((n-69)/12)/this.f});
+        this.port.postMessage({f:this.f,m,best:notes[bi]});
+      }else{this.tg=null;this.port.postMessage({f:0})}}
+    const k=.0005+this.speed**3*.05,W=this.win;
+    let ms=0;for(let i=0;i<L;i++)ms+=inp[i]*inp[i];const rms=Math.sqrt(ms/L);
+    const ys=Array.from({length:NV},()=>new Float32Array(L));
+    for(let i=0;i<L;i++){
       this.dl[this.di]=inp[i];
-      // two read heads sweeping a delay window, crossfaded (delay-line pitch shifter)
-      this.ph=(this.ph+(1-this.ratio)/W+1)%1;
-      let y=0;for(const p of [this.ph,(this.ph+.5)%1]){
-        const dly=p*W+2,r=this.di-dly,ri=Math.floor(r),fr=r-ri;
-        const a=this.dl[(ri+this.D)%this.D],c=this.dl[(ri+1+this.D)%this.D];
-        y+=(a+(c-a)*fr)*Math.sin(Math.PI*p)**2}
-      out[i]=y;this.di=(this.di+1)%this.D;
+      for(let n=0;n<this.voices.length&&n<NV;n++){
+        const v=this.v[n],vc=this.voices[n];
+        // unvoiced: keep the fixed interval for shifted voices, natural for the lead
+        const tgt=this.tg?this.tg[n]:2**(vc.semi/12);
+        v.ratio+=(tgt-v.ratio)*k;
+        v.ph=(v.ph+(1-v.ratio)/W+1)%1;
+        let y=0;for(const p of [v.ph,(v.ph+.5)%1]){
+          const r=this.di-(p*W+2),ri=Math.floor(r),fr=r-ri;
+          const a=this.dl[(ri+this.D)%this.D],c=this.dl[(ri+1+this.D)%this.D];
+          y+=(a+(c-a)*fr)*Math.sin(Math.PI*p)**2}
+        ys[n][i]=y*vc.level;
+      }
+      this.di=(this.di+1)%this.D;
+    }
+    if(this.mode==='live'){for(let n=0;n<out.length;n++)out[n].set(ys[n]||ys[0].fill(0));return true}
+    for(const c of out)c.fill(0);
+    if(this.hold)return true; // our own playback is sounding: don't record it
+    if(!this.speaking){
+      this.pre.push(ys);if(this.pre.length>20)this.pre.shift(); // ~0.2 s pre-roll
+      if(rms>.02){this.speaking=true;this.quiet=0;this.rec=this.pre;this.len=this.pre.length*L;this.pre=[];this.port.postMessage({state:'rec'})}
+      return true;
+    }
+    this.rec.push(ys);this.len+=L;
+    this.quiet=rms<.012?this.quiet+L:0;
+    if(this.quiet>this.pause*sampleRate||this.len>20*sampleRate){
+      const keep=this.len-Math.max(0,this.quiet-.15*sampleRate);
+      const ph=Array.from({length:NV},()=>new Float32Array(keep));
+      let o=0;for(const blk of this.rec){if(o>=keep)break;const nn=Math.min(blk[0].length,keep-o);
+        for(let n=0;n<NV;n++)ph[n].set(blk[n].subarray(0,nn),o);o+=blk[0].length}
+      this.rec=[];this.len=0;this.speaking=false;this.quiet=0;
+      if(keep>.25*sampleRate){this.hold=true;this.port.postMessage({phrase:ph},ph.map(a=>a.buffer))}
+      else this.port.postMessage({state:'idle'});
     }
     return true;
   }
 }
 registerProcessor('tuner',Tuner);`;
-let tuner=null,micStream=null,voiceGain=null;
+
+// Vocal style presets. Each is a production recipe; it never imitates a specific person's voice.
+// voices: [scale steps, extra semitones, level, pan]
+const VOCALS={
+  'Hard tune (T-Pain style)':      {retune:100,voices:[[0,0,1,0]],rev:.25,delay:[0,0,0],grit:0,hp:90,lp:14000},
+  'Moody R&B (Drake style)':       {retune:70,voices:[[0,0,1,0],[0,.1,.4,-.5],[0,-.1,.4,.5]],rev:.5,delay:[.38,.25,.2],grit:0,hp:120,lp:5500},
+  'Melodic rap (Lil Wayne / Future style)':{retune:95,voices:[[0,0,1,0],[0,-12,.25,0]],rev:.15,delay:[.18,.3,.25],grit:.4,hp:160,lp:11000},
+  'Stacked harmonies (Bon Iver style)':{retune:100,voices:[[0,0,1,0],[2,0,.6,-.6],[4,0,.5,.6],[0,-12,.45,0]],rev:.55,delay:[0,0,0],grit:0,hp:80,lp:12000},
+  'Pop polish (natural)':          {retune:40,voices:[[0,0,1,0],[0,.08,.35,-.4]],rev:.25,delay:[.25,.15,.1],grit:0,hp:100,lp:15000},
+  'Gospel octaves':                {retune:80,voices:[[0,0,1,0],[0,12,.35,-.3],[0,-12,.45,.3]],rev:.45,delay:[0,0,0],grit:0,hp:70,lp:13000},
+  'Deep voice':                    {retune:85,voices:[[0,-5,1,0]],rev:.2,delay:[0,0,0],grit:.1,hp:60,lp:9000},
+  'Chipmunk':                      {retune:100,voices:[[0,12,1,0]],rev:.15,delay:[0,0,0],grit:0,hp:200,lp:16000},
+  'Old telephone':                 {retune:90,voices:[[0,0,1,0]],rev:.05,delay:[0,0,0],grit:.55,hp:600,lp:3000},
+  'Clean (tuning only)':           {retune:60,voices:[[0,0,1,0]],rev:.1,delay:[0,0,0],grit:0,hp:60,lp:18000}
+};
+const vstyle=$('vstyle');vstyle.innerHTML=Object.keys(VOCALS).map(k=>`<option>${k}</option>`).join('');
+
+let tuner=null,micStream=null,voiceGain=null,vfx=null;
 const NAMES=['C','C#','D','Eb','E','F','F#','G','Ab','A','Bb','B'];
 const scalePcs=()=>[...new Set(SCALES[sel.value].map(n=>(Math.round(12*Math.log2(freq(n)/440))+69)%12))];
+function gritCurve(a){const c=new Float32Array(1024),k=a*40;for(let i=0;i<1024;i++){const x=i/511.5-1;c[i]=k?Math.tanh(x*(1+k))/Math.tanh(1+k):x}return c}
+function buildVoiceChain(){
+  const split=ac.createChannelSplitter(4),sum=ac.createGain(),pans=[],lv=[];
+  for(let n=0;n<4;n++){const g=ac.createGain(),p=ac.createStereoPanner();split.connect(g,n);g.connect(p);p.connect(sum);lv.push(g);pans.push(p)}
+  const hp=ac.createBiquadFilter(),lp=ac.createBiquadFilter(),sh=ac.createWaveShaper();
+  hp.type='highpass';lp.type='lowpass';sh.oversample='2x';
+  const dl=ac.createDelay(1),fb=ac.createGain(),dmix=ac.createGain(),rsend=ac.createGain();
+  sum.connect(hp);hp.connect(lp);lp.connect(sh);sh.connect(voiceGain);
+  sh.connect(dl);dl.connect(fb);fb.connect(dl);dl.connect(dmix);dmix.connect(voiceGain);
+  voiceGain.connect(rsend);rsend.connect(revIn);
+  vfx={split,pans,lv,hp,lp,sh,dl,fb,dmix,rsend};
+}
+function applyStyle(){
+  const st=VOCALS[vstyle.value];$('retune').value=st.retune;
+  if(!vfx)return;
+  const t=ac.currentTime;
+  vfx.hp.frequency.setTargetAtTime(st.hp,t,.05);vfx.lp.frequency.setTargetAtTime(st.lp,t,.05);
+  vfx.sh.curve=gritCurve(st.grit);
+  vfx.dl.delayTime.setTargetAtTime(st.delay[0]||.01,t,.05);vfx.fb.gain.value=st.delay[1];vfx.dmix.gain.value=st.delay[2];
+  vfx.rsend.gain.value=st.rev*1.5;
+  for(let n=0;n<4;n++){const v=st.voices[n];vfx.pans[n].pan.value=v?v[3]:0;vfx.lv[n].gain.value=v?1:0}
+  syncTuner();
+}
 async function micOn(){
   initAudio();await ac.resume();
   if(!tuner){
     await ac.audioWorklet.addModule(URL.createObjectURL(new Blob([TUNER],{type:'text/javascript'})));
-    tuner=new AudioWorkletNode(ac,'tuner');voiceGain=ac.createGain();
-    tuner.connect(voiceGain);voiceGain.connect(master);
+    tuner=new AudioWorkletNode(ac,'tuner',{numberOfOutputs:1,outputChannelCount:[4]});
+    voiceGain=ac.createGain();voiceGain.connect(master);buildVoiceChain();tuner.connect(vfx.split);
     tuner.port.onmessage=e=>{const d=e.data,el=$('tunerOut');
+      if(d.phrase){playPhrase(d.phrase);return}
+      if(d.state){$('tunerState').textContent=d.state==='rec'?'● Recording':'Listening…';return}
       if(!d.f){el.textContent='…';return}
       const cents=Math.round((d.m-d.best)*100);
       el.textContent=`${NAMES[((Math.round(d.m)%12)+12)%12]} ${cents>0?'+':''}${cents}¢ → ${NAMES[d.best%12]}`};
   }
   micStream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
   const src=ac.createMediaStreamSource(micStream);src.connect(tuner);micStream.src=src;
-  syncTuner();
+  applyStyle();tuner.port.postMessage({reset:true,mode:$('vmode').value});setModeLabel();
 }
-function micOff(){if(micStream){micStream.src.disconnect();micStream.getTracks().forEach(t=>t.stop());micStream=null}$('tunerOut').textContent=''}
+function playPhrase(ph){
+  const b=ac.createBuffer(4,ph[0].length,ac.sampleRate);ph.forEach((a,n)=>b.copyToChannel(a,n));
+  const src=ac.createBufferSource();src.buffer=b;src.connect(vfx.split);
+  $('tunerState').textContent='▶ Playing back';
+  src.onended=()=>{tuner.port.postMessage({hold:false});setModeLabel()};
+  src.start();
+}
+function micOff(){if(micStream){micStream.src.disconnect();micStream.getTracks().forEach(t=>t.stop());micStream=null}$('tunerOut').textContent='';$('tunerState').textContent=''}
+function setModeLabel(){$('tunerState').textContent=!micStream?'':$('vmode').value==='live'?'Live':'Listening…'}
 function syncTuner(){
   if(!tuner)return;
-  tuner.port.postMessage({speed:$('retune').value/100,pcs:scalePcs()});
+  const st=VOCALS[vstyle.value];
+  tuner.port.postMessage({speed:$('retune').value/100,pcs:scalePcs(),
+    voices:st.voices.map(([steps,semi,level])=>({steps,semi,level}))});
   voiceGain.gain.value=$('vvol').value/100;
 }
 $('mic').onclick=async()=>{
@@ -355,7 +441,9 @@ $('mic').onclick=async()=>{
   try{await micOn();b.textContent='Mic on';b.setAttribute('aria-pressed','true')}
   catch(e){console.warn(e);$('tunerOut').textContent='Microphone not available (allow it, and open the page over https).'}
 };
+vstyle.onchange=applyStyle;
 $('retune').oninput=syncTuner;$('vvol').oninput=syncTuner;
+$('vmode').onchange=()=>{if(tuner)tuner.port.postMessage({mode:$('vmode').value,reset:true});setModeLabel()};
 
 // ---------- index fingertip tracking (MediaPipe Hand Landmarker) ----------
 let hands=null,lastVT=-1,tips=[],inside=new Map();
