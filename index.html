@@ -23,7 +23,8 @@ video,canvas{position:absolute;inset:0;width:100%;height:100%}
 video{transform:scaleX(-1);object-fit:cover;opacity:.55}
 #hint{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:24px;color:var(--steel);pointer-events:none}
 #hint b{display:block;color:var(--ink);font-size:22px;margin-bottom:6px}
-.bgrow{width:100%}#bgname{font-size:14px;color:var(--glow)}
+.bgrow{width:100%}#tunerOut{font-weight:600;color:var(--glow);min-width:9em}.lo{font-size:13px}
+#mic[aria-pressed=true]{background:#c8324a;border-color:#c8324a}#bgname{font-size:14px;color:var(--glow)}
 footer{max-width:1000px;padding:16px;color:var(--steel);font-size:14px;text-align:center}
 :focus-visible{outline:3px solid var(--glow);outline-offset:2px}
 </style>
@@ -50,6 +51,12 @@ footer{max-width:1000px;padding:16px;color:var(--steel);font-size:14px;text-alig
     <label>Music volume <input type="range" id="bgvol" min="0" max="100" value="45"></label>
     <span id="bgname"></span>
     <input type="file" id="bgfile" accept="audio/*" hidden>
+  </div>
+  <div class="controls bgrow">
+    <button id="mic" aria-pressed="false">Autotune mic</button>
+    <label>Retune <span class="lo">Natural</span><input type="range" id="retune" min="0" max="100" value="100"><span class="lo">T-Pain</span></label>
+    <label>Voice volume <input type="range" id="vvol" min="0" max="150" value="100"></label>
+    <span id="tunerOut" aria-live="polite"></span>
   </div>
 </header>
 <div id="stage">
@@ -267,6 +274,89 @@ function analyse(){
   prev=cur;
 }
 
+// ---------- voice autotune (mic -> pitch detect -> snap to scale -> pitch shift) ----------
+const TUNER=`
+class Tuner extends AudioWorkletProcessor{
+  constructor(){super();
+    this.N=2048;this.buf=new Float32Array(this.N);this.w=0;this.hop=0;
+    this.D=8192;this.dl=new Float32Array(this.D);this.di=0;
+    this.win=Math.round(sampleRate*.035);this.ph=0;
+    this.ratio=1;this.target=1;this.speed=.5;this.pcs=[2,9,10,0,4,5,7];this.on=true;
+    this.port.onmessage=e=>Object.assign(this,e.data);
+  }
+  yin(){ // returns frequency or 0
+    const N=this.N,W=N/2,b=this.buf,o=this.w,d=new Float32Array(W);
+    const x=i=>b[(o+i)%N];
+    const minL=Math.floor(sampleRate/1000),maxL=Math.min(W-1,Math.floor(sampleRate/70));
+    let rms=0;for(let i=0;i<N;i++)rms+=b[i]*b[i];if(Math.sqrt(rms/N)<.01)return 0;
+    for(let t=1;t<=maxL;t++){let s=0;for(let i=0;i<W;i++){const v=x(i)-x(i+t);s+=v*v}d[t]=s}
+    let run=0;d[0]=1;for(let t=1;t<=maxL;t++){run+=d[t];d[t]=d[t]*t/(run||1)}
+    for(let t=minL;t<maxL;t++)if(d[t]<.15){while(t+1<maxL&&d[t+1]<d[t])t++;
+      const a=d[t-1],c=d[t+1],den=a+c-2*d[t],sh=den?(a-c)/(2*den):0;return sampleRate/(t+sh)}
+    return 0;
+  }
+  snap(f){
+    const m=69+12*Math.log2(f/440);let best=0,bd=99;
+    for(let k=Math.floor(m)-12;k<=Math.ceil(m)+12;k++)
+      if(this.pcs.includes(((k%12)+12)%12)&&Math.abs(k-m)<bd){bd=Math.abs(k-m);best=k}
+    return {m,best,f:440*2**((best-69)/12)};
+  }
+  process(ins,outs){
+    const inp=ins[0]&&ins[0][0],out=outs[0][0];if(!out)return true;
+    if(!inp){out.fill(0);return true}
+    for(let i=0;i<inp.length;i++){this.buf[this.w]=inp[i];this.w=(this.w+1)%this.N}
+    this.hop+=inp.length;
+    if(this.hop>=512){this.hop=0;const f=this.yin();
+      if(f){const s=this.snap(f);this.target=s.f/f;this.port.postMessage({f,m:s.m,best:s.best})}
+      else{this.target=1;this.port.postMessage({f:0})}}
+    const k=.0005+this.speed**3*.05, W=this.win;
+    for(let i=0;i<inp.length;i++){
+      this.ratio+=((this.on?this.target:1)-this.ratio)*k;
+      this.dl[this.di]=inp[i];
+      // two read heads sweeping a delay window, crossfaded (delay-line pitch shifter)
+      this.ph=(this.ph+(1-this.ratio)/W+1)%1;
+      let y=0;for(const p of [this.ph,(this.ph+.5)%1]){
+        const dly=p*W+2,r=this.di-dly,ri=Math.floor(r),fr=r-ri;
+        const a=this.dl[(ri+this.D)%this.D],c=this.dl[(ri+1+this.D)%this.D];
+        y+=(a+(c-a)*fr)*Math.sin(Math.PI*p)**2}
+      out[i]=y;this.di=(this.di+1)%this.D;
+    }
+    return true;
+  }
+}
+registerProcessor('tuner',Tuner);`;
+let tuner=null,micStream=null,voiceGain=null;
+const NAMES=['C','C#','D','Eb','E','F','F#','G','Ab','A','Bb','B'];
+const scalePcs=()=>[...new Set(SCALES[sel.value].map(n=>(Math.round(12*Math.log2(freq(n)/440))+69)%12))];
+async function micOn(){
+  initAudio();await ac.resume();
+  if(!tuner){
+    await ac.audioWorklet.addModule(URL.createObjectURL(new Blob([TUNER],{type:'text/javascript'})));
+    tuner=new AudioWorkletNode(ac,'tuner');voiceGain=ac.createGain();
+    tuner.connect(voiceGain);voiceGain.connect(master);
+    tuner.port.onmessage=e=>{const d=e.data,el=$('tunerOut');
+      if(!d.f){el.textContent='…';return}
+      const cents=Math.round((d.m-d.best)*100);
+      el.textContent=`${NAMES[((Math.round(d.m)%12)+12)%12]} ${cents>0?'+':''}${cents}¢ → ${NAMES[d.best%12]}`};
+  }
+  micStream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
+  const src=ac.createMediaStreamSource(micStream);src.connect(tuner);micStream.src=src;
+  syncTuner();
+}
+function micOff(){if(micStream){micStream.src.disconnect();micStream.getTracks().forEach(t=>t.stop());micStream=null}$('tunerOut').textContent=''}
+function syncTuner(){
+  if(!tuner)return;
+  tuner.port.postMessage({speed:$('retune').value/100,pcs:scalePcs()});
+  voiceGain.gain.value=$('vvol').value/100;
+}
+$('mic').onclick=async()=>{
+  const b=$('mic');
+  if(micStream){micOff();b.textContent='Autotune mic';b.setAttribute('aria-pressed','false');return}
+  try{await micOn();b.textContent='Mic on';b.setAttribute('aria-pressed','true')}
+  catch(e){console.warn(e);$('tunerOut').textContent='Microphone not available (allow it, and open the page over https).'}
+};
+$('retune').oninput=syncTuner;$('vvol').oninput=syncTuner;
+
 // ---------- index fingertip tracking (MediaPipe Hand Landmarker) ----------
 let hands=null,lastVT=-1,tips=[],inside=new Map();
 async function loadHands(){
@@ -356,7 +446,7 @@ $('start').onclick=async()=>{
     $('hint').innerHTML='<div><b>Camera not available</b>'+(e&&e.name==='NotAllowedError'?'Permission was denied. Allow the camera in your browser and try again.':'Open this page over https or localhost, in a browser with a webcam.')+' You can still tap the notes.</div>';
   }
 };
-sel.onchange=()=>{layout();if(ac&&$('bg').value==='drone')applyBg()};
+sel.onchange=()=>{layout();syncTuner();if(ac&&$('bg').value==='drone')applyBg()};
 $('showCam').onchange=e=>vid.style.opacity=e.target.checked?.55:0;
 cv.addEventListener('pointerdown',e=>{
   const r=cv.getBoundingClientRect(),px=(e.clientX-r.left)/r.width,py=(e.clientY-r.top)/r.height;
