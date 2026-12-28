@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Air handpan</title>
-<meta name="claude:search" content="A camera-played virtual instrument: point your index fingertips at glowing note circles on a webcam view to play handpan, guitar, hand drum, kalimba, pad or bell sounds, with optional backing music.">
+<meta name="claude:search" content="A camera-played virtual instrument: point your index fingertips at glowing note circles on a webcam view to play handpan, guitar, hand drum, kalimba, pad or bell sounds, with optional backing music, voice autotune, and a Drop lab where floating pads launch DJ loops, build-ups and drops.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;600;700&display=swap" rel="stylesheet">
 <style>
@@ -24,6 +24,9 @@ video{transform:scaleX(-1);object-fit:cover;opacity:.55}
 #hint{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:24px;color:var(--steel);pointer-events:none}
 #hint b{display:block;color:var(--ink);font-size:22px;margin-bottom:6px}
 .bgrow{width:100%}#tunerState{font-size:14px;color:var(--ink)}#tunerOut{font-weight:600;color:var(--glow);min-width:9em}.lo{font-size:13px}
+.seg{display:flex;border:1px solid #3a474c;border-radius:22px;overflow:hidden}.seg button{border:0;border-radius:0}
+.seg button[aria-pressed=true]{background:var(--ink);color:#0d1012;font-weight:700}
+body[data-app=lab] .pan,body:not([data-app=lab]) .lab{display:none!important}
 #mic[aria-pressed=true]{background:#c8324a;border-color:#c8324a}#bgname{font-size:14px;color:var(--glow)}
 footer{max-width:1000px;padding:16px;color:var(--steel);font-size:14px;text-align:center}
 :focus-visible{outline:3px solid var(--glow);outline-offset:2px}
@@ -32,15 +35,21 @@ footer{max-width:1000px;padding:16px;color:var(--steel);font-size:14px;text-alig
 <body>
 <header>
   <h1>Air handpan</h1>
+  <div class="seg" role="group" aria-label="Section"><button id="appPan" aria-pressed="true">Handpan</button><button id="appLab" aria-pressed="false">Drop lab</button></div>
   <div class="controls">
     <button class="go" id="start">Start camera</button>
-    <label>Sound <select id="inst"></select></label>
+    <label class="pan">Sound <select id="inst"></select></label>
     <select id="scale" aria-label="Scale"></select>
     <label>Play with <select id="mode"><option value="finger">Index fingertip</option><option value="motion">Any movement</option></select></label>
-    <label id="sensL" hidden>Sensitivity <input type="range" id="sens" min="1" max="10" value="6"></label>
+    <label id="sensL">Sensitivity <input type="range" id="sens" min="1" max="10" value="6"></label>
     <label><input type="checkbox" id="showCam" checked> Show camera</label>
   </div>
-  <div class="controls bgrow">
+  <div class="controls bgrow lab">
+    <label>Tempo <input type="range" id="lbpm" min="80" max="160" value="124"></label>
+    <label>Lab volume <input type="range" id="lvol" min="0" max="120" value="80"></label>
+    <span class="lo">Pink pads are drums, blue are synths. VOX chops your last autotuned line.</span>
+  </div>
+  <div class="controls bgrow pan">
     <label>Background music <select id="bg">
       <option value="off">Off</option>
       <option value="drone">Ambient drone</option>
@@ -67,7 +76,7 @@ footer{max-width:1000px;padding:16px;color:var(--steel);font-size:14px;text-alig
   <canvas id="cv"></canvas>
   <div id="hint"><div><b>Point at the notes</b>Press "Start camera" and allow webcam access. Only your index fingertips play: touch a circle with one to strike it. You can also tap the notes.</div></div>
 </div>
-<footer><span id="status">Each circle is a note. Move an index fingertip into one to strike it, then out and back in to strike again. The centre is the deep "ding".</span></footer>
+<footer><span id="status">Each circle is a note. Move an index fingertip into one to strike it; flick down inside it to strike again. The centre is the deep "ding".</span></footer>
 <script>
 {
 const SCALES={
@@ -91,13 +100,14 @@ const octx=off.getContext('2d',{willReadFrequently:true});
 let prev=null;
 
 function layout(){
+  if(app==='lab'){zones=labZones();return}
   const notes=SCALES[sel.value];
   // ding in centre, 8 tone fields around an ellipse
   zones=notes.map((n,i)=>{
     if(i===0)return{n,x:.5,y:.5,r:.17};
     const a=-Math.PI/2+(i-1)*(2*Math.PI/8)+Math.PI/8;
     return{n,x:.5+.37*Math.cos(a),y:.5+.37*Math.sin(a),r:.12};
-  }).map(z=>({...z,f:freq(z.n),hit:0,last:0,level:0}));
+  }).map(z=>({...z,kind:'note',f:freq(z.n),hit:0,last:0,level:0}));
 }
 
 let revIn=null,bgGain=null,bgTimer=null,bgNodes=[],bgAudio=null,bgSrc=null,step=0,nextT=0;
@@ -186,7 +196,8 @@ inst.innerHTML=Object.keys(INSTRUMENTS).map(k=>`<option>${k}</option>`).join('')
 function strike(z,vel=1){
   if(!ac)initAudio();
   if(ac.state==='suspended')ac.resume();
-  INSTRUMENTS[inst.value](z.f,vel,ac.currentTime,z.r>.1);
+  if(z.kind!=='note')padHit(z,vel);
+  else INSTRUMENTS[inst.value](z.f,vel,ac.currentTime,z.r>.1);
   z.hit=1;z.last=performance.now();
 }
 
@@ -260,11 +271,12 @@ function analyse(){
     const need=.16-$('sens').value*.012; // fraction of zone that must move
     const now=performance.now();
     for(const z of zones){
-      const cx=z.x*W,cy=z.y*H,rx=z.r*W*.75,ry=z.r*W*.75; // circle in pixels (square-ish)
+      if(z.kind==='strip')continue;
+      const hw=z.w?z.w/2:z.r*.75,hh=z.w?z.h/2:z.r; // half size in stage fractions
       let moved=0,tot=0;
-      for(let y=Math.max(0,cy-ry|0);y<Math.min(H,cy+ry);y+=2)
-        for(let x=Math.max(0,cx-rx|0);x<Math.min(W,cx+rx);x+=2){
-          if(((x-cx)/rx)**2+((y-cy)/ry)**2>1)continue;
+      for(let y=Math.max(0,(z.y-hh)*H|0);y<Math.min(H,(z.y+hh)*H);y+=2)
+        for(let x=Math.max(0,(z.x-hw)*W|0);x<Math.min(W,(z.x+hw)*W);x+=2){
+          if(!within(z,x/W,y/H))continue;
           const i=(y*W+x)*4;
           const d=Math.abs(cur[i]-prev[i])+Math.abs(cur[i+1]-prev[i+1])+Math.abs(cur[i+2]-prev[i+2]);
           tot++;if(d>thr*3)moved++;
@@ -420,6 +432,7 @@ async function micOn(){
   applyStyle();tuner.port.postMessage({reset:true,mode:$('vmode').value});setModeLabel();
 }
 function playPhrase(ph){
+  lastPhrase=ph[0].slice();
   const b=ac.createBuffer(4,ph[0].length,ac.sampleRate);ph.forEach((a,n)=>b.copyToChannel(a,n));
   const src=ac.createBufferSource();src.buffer=b;src.connect(vfx.split);
   $('tunerState').textContent='▶ Playing back';
@@ -445,36 +458,233 @@ vstyle.onchange=applyStyle;
 $('retune').oninput=syncTuner;$('vvol').oninput=syncTuner;
 $('vmode').onchange=()=>{if(tuner)tuner.port.postMessage({mode:$('vmode').value,reset:true});setModeLabel()};
 
+// ---------- Drop lab: floating pads that launch loops, build-ups and drops ----------
+let app='pan',lastPhrase=null;
+const LAB={on:{},queue:{},build:-1,buildQ:false,dropQ:false,step:0,next:0,timer:null,cap:'',capUntil:0,filt:1,beat:0};
+const LOOPS=['kick','clap','hats','perc','bass','lead','chords','vox'];
+LOOPS.forEach(k=>LAB.on[k]=false);
+const PADS=[
+  // kind, key, label, x, y, w, h, colour
+  ['ctl','build','BUILD',.27,.14,.2,.15,'#ffb347'],
+  ['ctl','drop','DROP',.5,.14,.2,.15,'#ff4d6d'],
+  ['ctl','stop','STOP',.73,.14,.2,.15,'#9fb3b8'],
+  ['loop','kick','KICK',.16,.45,.15,.2,'#ff3fbf'],['loop','clap','CLAP',.34,.45,.15,.2,'#ff3fbf'],
+  ['loop','hats','HATS',.16,.7,.15,.2,'#ff3fbf'],['loop','perc','PERC',.34,.7,.15,.2,'#ff3fbf'],
+  ['loop','bass','BASS',.62,.45,.15,.2,'#39d6ff'],['loop','lead','LEAD',.8,.45,.15,.2,'#39d6ff'],
+  ['loop','chords','CHORDS',.62,.7,.15,.2,'#39d6ff'],['loop','vox','VOX',.8,.7,.15,.2,'#39d6ff'],
+  ['shot','impact','IMPACT',.3,.91,.17,.1,'#b48cff'],['shot','horn','HORN',.5,.91,.17,.1,'#b48cff'],['shot','riser','RISER',.7,.91,.17,.1,'#b48cff'],
+  ['strip','filter','FILTER',.955,.53,.07,.66,'#7dffb3']
+];
+const labZones=()=>PADS.map(([kind,key,label,x,y,w,h,col])=>({kind,key,label,x,y,w,h,col,hit:0,last:0,level:0}));
+let labBus,labFilt,drumBus,synthBus,labOut;
+function labInit(){
+  initAudio();if(labBus)return;
+  labOut=ac.createGain();labOut.gain.value=$('lvol').value/100;labOut.connect(master);
+  labFilt=ac.createBiquadFilter();labFilt.type='lowpass';labFilt.frequency.value=20000;labFilt.Q.value=2;labFilt.connect(labOut);
+  drumBus=ac.createGain();synthBus=ac.createGain();drumBus.connect(labFilt);synthBus.connect(labFilt);labBus=true;
+}
+// key of the lab follows the scale picker
+function labNote(deg,oct=0){
+  const pcs=scalePcs(),root=(Math.round(12*Math.log2(freq(SCALES[sel.value][0])/440))+69)%12,ns=[];
+  for(let k=24;k<=96;k++)if(pcs.includes(k%12))ns.push(k);
+  let ri=ns.findIndex(k=>k%12===root&&k>=36);
+  const m=ns[Math.max(0,Math.min(ns.length-1,ri+deg))]+12*oct;return 440*2**((m-69)/12);
+}
+const PROG=[0,5,2,6]; // i - VI - III - VII
+function nz(t,sec,type,f,q,peak,dec,out,f2){
+  const s=ac.createBufferSource(),fl=ac.createBiquadFilter(),g=ac.createGain();
+  s.buffer=noise(Math.max(.05,Math.ceil(sec*10)/10));fl.type=type;fl.frequency.setValueAtTime(f,t);fl.Q.value=q;
+  if(f2)fl.frequency.exponentialRampToValueAtTime(f2,t+sec);
+  env(g,t,peak,.002,dec);s.connect(fl);fl.connect(g);g.connect(out);s.start(t);s.stop(t+sec+.05);
+}
+function lkick(t,peak=1){const o=ac.createOscillator(),g=ac.createGain();o.frequency.setValueAtTime(150,t);o.frequency.exponentialRampToValueAtTime(42,t+.11);
+  env(g,t,peak,.002,.32);o.connect(g);g.connect(drumBus);o.start(t);o.stop(t+.4);
+  if(LAB.on.kick){const gg=synthBus.gain;gg.cancelScheduledValues(t);gg.setValueAtTime(.35,t);gg.linearRampToValueAtTime(1,t+.22)}} // sidechain pump
+function lclap(t,peak=.5){[0,.012,.024].forEach(d=>nz(t+d,.2,'bandpass',1500,1.2,peak,.12,drumBus))}
+function synthNote(f,t,dur,type,peak,cut,out=synthBus,det=[0]){
+  const lp=ac.createBiquadFilter(),g=ac.createGain();lp.type='lowpass';lp.frequency.setValueAtTime(cut,t);lp.frequency.exponentialRampToValueAtTime(cut*.3,t+dur);
+  env(g,t,peak,.005,dur);lp.connect(g);g.connect(out);
+  det.forEach(d=>{const o=ac.createOscillator();o.type=type;o.frequency.value=f;o.detune.value=d;o.connect(lp);o.start(t);o.stop(t+dur+.1)});
+}
+function impact(t){
+  const o=ac.createOscillator(),g=ac.createGain();o.frequency.setValueAtTime(110,t);o.frequency.exponentialRampToValueAtTime(30,t+1.2);
+  env(g,t,1,.005,1.4);o.connect(g);g.connect(labOut);o.start(t);o.stop(t+1.6);
+  nz(t,1.6,'highpass',2500,.7,.35,1.4,labOut);
+}
+function horn(t){
+  const f=labNote(0,1);
+  [[0,.12],[.16,.12],[.32,.55]].forEach(([d,len])=>{const s=t+d,g=ac.createGain(),lp=ac.createBiquadFilter();lp.type='lowpass';lp.frequency.value=2600;
+    g.gain.setValueAtTime(0,s);g.gain.linearRampToValueAtTime(.22,s+.01);g.gain.setValueAtTime(.22,s+len-.04);g.gain.linearRampToValueAtTime(0,s+len);
+    lp.connect(g);g.connect(labOut);
+    [1,1.008,1.5,2].forEach(m=>{const o=ac.createOscillator();o.type='sawtooth';o.frequency.setValueAtTime(f*m,s);
+      if(len>.3)o.frequency.linearRampToValueAtTime(f*m*.9,s+len);o.connect(lp);o.start(s);o.stop(s+len+.02)})});
+}
+function riser(t,sec){nz(t,sec,'bandpass',300,3,.3,sec,labOut,9000)}
+function vox(t,f,slice){
+  if(lastPhrase){ // chop the last autotuned line
+    const L=lastPhrase.length,len=Math.min(L/8,ac.sampleRate*.3),b=ac.createBuffer(1,ac.sampleRate*.14,ac.sampleRate),d=b.getChannelData(0),off=Math.floor((slice%8)*len);
+    for(let i=0;i<d.length;i++){d[i]=(lastPhrase[(off+i)%L]||0)*Math.min(1,i/200,(d.length-i)/400)}
+    const s=ac.createBufferSource(),g=ac.createGain();g.gain.value=1.1;s.buffer=b;s.connect(g);g.connect(synthBus);s.start(t);
+  }else{ // synth "ah" when nothing is recorded yet
+    const g=ac.createGain();env(g,t,.5,.01,.16);g.connect(synthBus);
+    [[800,6],[1200,8]].forEach(([ff,q])=>{const bp=ac.createBiquadFilter();bp.type='bandpass';bp.frequency.value=ff;bp.Q.value=q;bp.connect(g);
+      const o=ac.createOscillator();o.type='square';o.frequency.value=f;o.connect(bp);o.start(t);o.stop(t+.2)});
+  }
+}
+function caption(text,ms=2500){LAB.cap=text;LAB.capUntil=performance.now()+ms}
+function doDrop(t){
+  LAB.build=-1;LAB.dropQ=false;
+  ['kick','clap','hats','perc','bass','lead','chords'].forEach(k=>LAB.on[k]=true);
+  if(lastPhrase)LAB.on.vox=true;
+  labFilt.frequency.cancelScheduledValues(t);labFilt.frequency.setValueAtTime(20000,t);
+  impact(t);caption('DROP!',1800);
+}
+function labStep(t){
+  const s=LAB.step%16,bar=Math.floor(LAB.step/16),sp=60/$('lbpm').value/4;
+  if(s===0){
+    Object.assign(LAB.on,LAB.queue);LAB.queue={};
+    if(LAB.build>=32||LAB.dropQ)doDrop(t);
+    if(LAB.buildQ){LAB.buildQ=false;LAB.build=0;LAB.on.kick=false;
+      riser(t,sp*32);labFilt.frequency.cancelScheduledValues(t);labFilt.frequency.setValueAtTime(350,t);labFilt.frequency.exponentialRampToValueAtTime(14000,t+sp*32);
+      caption('Drop incoming…',sp*32*1000)}
+  }
+  if(s%4===0)LAB.beatAt=t;
+  const deg=PROG[bar%4],on=LAB.on;
+  if(LAB.build>=0){ // snare roll that speeds up
+    const b=LAB.build,ev=b<8?4:b<16?2:1;
+    if(b%ev===0)lclap(t,.15+.4*b/32);
+    LAB.build++;
+  }
+  if(on.kick&&s%4===0)lkick(t);
+  if(on.clap&&(s===4||s===12))lclap(t);
+  if(on.hats){if(s%4===2)nz(t,.06,'highpass',8000,.7,.18,.05,drumBus);else if(s%2)nz(t,.03,'highpass',9000,.7,.06,.02,drumBus)}
+  if(on.perc&&[3,6,11,14].includes(s)){const o=ac.createOscillator(),g=ac.createGain();o.frequency.value=820;env(g,t,.25,.001,.05);o.connect(g);g.connect(drumBus);o.start(t);o.stop(t+.08);nz(t,.03,'bandpass',2500,4,.12,.03,drumBus)}
+  if(on.bass&&(s%4===2||s===15))synthNote(labNote(deg,-1),t,sp*1.6,'sawtooth',.35,420,synthBus,[-6,6]);
+  if(on.lead&&s%2===0)synthNote(labNote(deg+[0,2,4,7][(s/2)%4],1),t,sp*1.3,'square',.09,3200,synthBus,[-8,8]);
+  if(on.chords&&[0,3,6,10].includes(s))[0,2,4].forEach(i=>synthNote(labNote(deg+i),t,sp*2.4,'sawtooth',.06,1800,synthBus,[-10,10]));
+  if(on.vox&&[0,3,6,8,11,14].includes(s))vox(t,labNote(deg+[0,4,2,0,7,4][[0,3,6,8,11,14].indexOf(s)],1),bar*6+s);
+  LAB.step++;
+}
+function labRun(on){
+  clearInterval(LAB.timer);LAB.timer=null;if(!on)return;
+  labInit();LAB.timer=setInterval(()=>{while(LAB.next<ac.currentTime+.12){labStep(LAB.next);LAB.next+=60/$('lbpm').value/4}},25);
+}
+const anyOn=()=>LOOPS.some(k=>LAB.on[k])||Object.values(LAB.queue).some(Boolean)||LAB.build>=0||LAB.buildQ||LAB.dropQ;
+function kick0(){ // nothing playing yet: start right away instead of waiting a bar
+  if(!anyOn()){LAB.step=0;LAB.next=ac.currentTime+.05}
+}
+function padHit(z,vel){
+  labInit();const t=ac.currentTime;
+  if(z.kind==='loop'){kick0();const cur=z.key in LAB.queue?LAB.queue[z.key]:LAB.on[z.key];LAB.queue[z.key]=!cur;
+    if(z.key==='vox'&&!lastPhrase)caption('Tip: sing a line with the autotune mic to chop your own voice',3500)}
+  else if(z.key==='build'){kick0();LAB.buildQ=true}
+  else if(z.key==='drop'){kick0();LAB.dropQ=true;LAB.buildQ=false}
+  else if(z.key==='stop'){LOOPS.forEach(k=>LAB.on[k]=false);LAB.queue={};LAB.build=-1;LAB.buildQ=LAB.dropQ=false;
+    labFilt.frequency.cancelScheduledValues(t);labFilt.frequency.setValueAtTime(20000,t);
+    const o=ac.createOscillator(),g=ac.createGain();o.type='sawtooth';o.frequency.setValueAtTime(400,t);o.frequency.exponentialRampToValueAtTime(40,t+1);
+    env(g,t,.15,.01,1);o.connect(g);g.connect(labOut);o.start(t);o.stop(t+1.1);caption('',0)}
+  else if(z.key==='impact')impact(t);
+  else if(z.key==='horn')horn(t);
+  else if(z.key==='riser')riser(t,60/$('lbpm').value*4);
+}
+function stripSet(z,py){ // hand height on the strip = filter cutoff (top open, bottom closed)
+  if(LAB.build>=0)return;
+  const v=Math.max(0,Math.min(1,1-(py-(z.y-z.h/2))/z.h));LAB.filt=v;
+  labFilt.frequency.setTargetAtTime(150*2**(v*7.06),ac.currentTime,.03);
+}
+function stripRelease(){if(!labBus)return;LAB.filt=1;labFilt.frequency.setTargetAtTime(20000,ac.currentTime,.25)}
+function drawPad(z,w,h,s){
+  const x=(z.x-z.w/2)*w,y=(z.y-z.h/2)*h,pw=z.w*w,ph=z.h*h,r=Math.min(pw,ph)*.18;
+  z.hit*=.9;
+  const live=z.kind==='loop'&&LAB.on[z.key],queued=z.kind==='loop'&&z.key in LAB.queue&&LAB.queue[z.key]!==LAB.on[z.key];
+  const building=(z.key==='build'&&(LAB.build>=0||LAB.buildQ))||(z.key==='drop'&&LAB.dropQ);
+  const pulse=LAB.beatAt?Math.max(0,1-(ac.currentTime-LAB.beatAt)*4):0;
+  ctx.beginPath();ctx.roundRect(x,y,pw,ph,r);
+  ctx.globalAlpha=live?.55+.35*pulse:building?.35+.3*Math.abs(Math.sin(performance.now()/120)):.18+.5*z.hit;
+  ctx.fillStyle=z.col;ctx.fill();ctx.globalAlpha=1;
+  ctx.lineWidth=(2+4*z.hit)*devicePixelRatio;ctx.strokeStyle=z.col;
+  if(queued){ctx.setLineDash([8*devicePixelRatio,6*devicePixelRatio]);ctx.lineDashOffset=-performance.now()/30}
+  ctx.stroke();ctx.setLineDash([]);
+  if(z.kind==='strip'){const fy=y+ph*(1-LAB.filt);ctx.fillStyle=z.col;ctx.fillRect(x+4,fy-3*devicePixelRatio,pw-8,6*devicePixelRatio)}
+  ctx.fillStyle='#fff';ctx.font=`700 ${Math.round(s*(z.kind==='strip'?.024:.034))}px Outfit,sans-serif`;
+  ctx.textAlign='center';ctx.textBaseline='middle';
+  if(z.kind==='strip'){ctx.save();ctx.translate(x+pw/2,y+ph/2);ctx.rotate(-Math.PI/2);ctx.fillText(z.label,0,0);ctx.restore()}
+  else ctx.fillText(z.label,x+pw/2,y+ph/2);
+}
+function drawCaption(w,h,s){
+  if(!LAB.cap||performance.now()>LAB.capUntil)return;
+  ctx.font=`700 ${Math.round(s*.07)}px Outfit,sans-serif`;ctx.textAlign='center';ctx.textBaseline='middle';
+  ctx.lineWidth=6*devicePixelRatio;ctx.strokeStyle='rgba(0,0,0,.6)';ctx.strokeText(LAB.cap,w/2,h*.3);ctx.fillStyle='#fff';ctx.fillText(LAB.cap,w/2,h*.3);
+}
+function setApp(a){
+  app=a;document.body.dataset.app=a;
+  $('appPan').setAttribute('aria-pressed',a==='pan');$('appLab').setAttribute('aria-pressed',a==='lab');
+  if(a==='lab'){if(ac&&$('bg').value!=='off'){$('bg').value='off';stopBg()}if(ac){labInit();labRun(true)}}
+  else{if(labBus){LOOPS.forEach(k=>LAB.on[k]=false);LAB.queue={};LAB.build=-1;LAB.buildQ=LAB.dropQ=false;labFilt.frequency.value=20000}labRun(false)}
+  $('status').textContent=a==='lab'
+    ?'Reach into a pad to bring a loop in on the next bar; reach again to take it out. BUILD rolls into a drop, DROP slams everything in, and the strip on the right sweeps the filter with your hand height.'
+    :'Each circle is a note. Move an index fingertip into one to strike it; flick down inside it to strike again. The centre is the deep "ding".';
+  inside.clear();layout();
+  if(location.hash!==(a==='lab'?'#drop-lab':'')&&!(a==='pan'&&!location.hash))history.replaceState(null,'',a==='lab'?'#drop-lab':location.pathname);
+}
+$('appPan').onclick=()=>setApp('pan');$('appLab').onclick=()=>{initAudio();ac.resume();setApp('lab')};
+$('lvol').oninput=e=>{if(labOut)labOut.gain.value=e.target.value/100};
+
 // ---------- index fingertip tracking (MediaPipe Hand Landmarker) ----------
 let hands=null,lastVT=-1,tips=[],inside=new Map();
 async function loadHands(){
   const {FilesetResolver,HandLandmarker}=await import('./mp/vision_bundle.mjs');
   const fs=await FilesetResolver.forVisionTasks('./mp/wasm');
   const opts=d=>({baseOptions:{modelAssetPath:'./mp/hand_landmarker.task',delegate:d},runningMode:'VIDEO',numHands:2,
-    minHandDetectionConfidence:.5,minHandPresenceConfidence:.5,minTrackingConfidence:.5});
+    minHandDetectionConfidence:.4,minHandPresenceConfidence:.35,minTrackingConfidence:.35});
   try{hands=await HandLandmarker.createFromOptions(fs,opts('GPU'))}
   catch(e){hands=await HandLandmarker.createFromOptions(fs,opts('CPU'))}
 }
 // zone hit test in stage-width units (circles are round on screen, stage is 4:3)
-const within=(z,px,py,grow=1)=>{const rr=z.r*.75*grow,dy=(py-z.y)*.75;return (px-z.x)**2+dy**2<rr*rr};
+const within=(z,px,py,grow=1)=>{
+  if(z.w)return Math.abs(px-z.x)<z.w/2*grow&&Math.abs(py-z.y)<z.h/2*grow;
+  const rr=z.r*.75*grow,dy=(py-z.y)*.75;return (px-z.x)**2+dy**2<rr*rr};
 const zoneAt=(px,py)=>zones.find(z=>within(z,px,py))||null;
+// One Euro filter: smooths jitter when the finger is still, stays fast when it moves
+function euro(st,x,dt,minCut=1.6,beta=.9){
+  const al=c=>1/(1+1/(2*Math.PI*c*dt));
+  if(st.x==null){st.x=x;st.dx=0;return x}
+  const dx=(x-st.x)/dt;st.dx+=al(4)*(dx-st.dx);
+  st.x+=al(minCut+beta*Math.abs(st.dx))*(x-st.x);return st.x;
+}
 function trackFingers(){
   if(!hands||!running||vid.readyState<2||vid.currentTime===lastVT)return;
   lastVT=vid.currentTime;
   const res=hands.detectForVideo(vid,performance.now());
-  const now=performance.now(),seen=new Set();
+  const now=performance.now(),seen=new Set(),sens=+$('sens').value;
+  const grow=1+(sens-5)*.04;          // hit area: 0.84x .. 1.2x
+  const tapV=2.6-sens*.17;            // down-flick speed (stage heights/s) that counts as a tap
   tips=(res.landmarks||[]).map((lm,h)=>{
     const t=lm[8],key=(res.handedness?.[h]?.[0]?.categoryName)||('h'+h);
-    const x=1-t.x,y=t.y;seen.add(key);
-    const prevTip=inside.get(key)||{zone:null,x,y,t:now};
-    // speed in stage widths per second, used for loudness
-    const sp=Math.hypot(x-prevTip.x,(y-prevTip.y)*.75)/Math.max(.016,(now-prevTip.t)/1000);
-    let zone=prevTip.zone;
-    // hysteresis: leave a circle only once clearly outside it, so jitter at the edge doesn't re-strike
-    if(zone&&!within(zone,x,y,1.15))zone=null;
-    const z=zoneAt(x,y);
-    if(z&&z!==zone){zone=z;if(now-z.last>120)strike(z,Math.min(1,.45+sp*.6))}
-    inside.set(key,{zone,x,y,t:now});
+    seen.add(key);
+    const st=inside.get(key)||{zone:null,t:now,fx:{},fy:{},vy:0,armed:false};
+    const dt=Math.max(.008,Math.min(.1,(now-st.t)/1000));
+    const x=euro(st.fx,1-t.x,dt),y=euro(st.fy,t.y,dt);
+    const vx=st.fx.dx,vy=st.fy.dx;      // smoothed velocity
+    const sp=Math.hypot(vx,vy*.75);
+    let zone=st.zone;
+    // hysteresis: leave a pad only once clearly outside it, so jitter at the edge doesn't re-strike
+    if(zone&&!within(zone,x,y,grow*1.15))zone=null;
+    const z=zones.find(q=>within(q,x,y,grow))||null;
+    // loop and control pads need a short dwell, so a hand sweeping across them on the way elsewhere doesn't toggle them
+    const dwell=z&&(z.kind==='loop'||z.kind==='ctl');
+    if(z&&z!==zone){zone=z;st.armed=false;
+      if(dwell)st.pend={z,at:now};else if(now-z.last>110)strike(z,Math.min(1,.45+sp*.6))}
+    else if(st.pend&&zone===st.pend.z&&now-st.pend.at>=150){if(now-zone.last>110)strike(zone,1);st.pend=null}
+    else if(zone&&(zone.kind==='note'||zone.kind==='shot')){
+      // tap inside the same pad: a quick downward flick that then slows sharply
+      if(vy>tapV){st.armed=true;st.peak=Math.max(st.peak||0,vy)}
+      else if(st.armed&&vy<tapV*.35){st.armed=false;if(now-zone.last>150)strike(zone,Math.min(1,.5+st.peak*.2));st.peak=0}
+    }
+    if(st.zone&&st.zone.kind==='strip'&&zone!==st.zone)stripRelease();
+    if(zone&&zone.kind==='strip')stripSet(zone,y);
+    if(st.pend&&zone!==st.pend.z)st.pend=null;
+    st.zone=zone;st.t=now;inside.set(key,st);
     return{x,y,on:!!zone};
   });
   for(const k of [...inside.keys()])if(!seen.has(k))inside.delete(k);
@@ -484,6 +694,7 @@ function draw(){
   const w=cv.width,h=cv.height,s=Math.min(w,h);
   ctx.clearRect(0,0,w,h);
   for(const z of zones){
+    if(z.kind!=='note'){drawPad(z,w,h,s);continue}
     const x=z.x*w,y=z.y*h;
     const rr=z.r*w*.75;
     z.hit*=.92;
@@ -499,6 +710,7 @@ function draw(){
     ctx.fillStyle='#fff';ctx.font=`600 ${Math.round(s*.035)}px Outfit,sans-serif`;
     ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText(z.n,x,y);
   }
+  if(app==='lab')drawCaption(w,h,s);
   for(const t of tips){
     ctx.beginPath();ctx.arc(t.x*w,t.y*h,(t.on?14:10)*devicePixelRatio,0,Math.PI*2);
     ctx.fillStyle=t.on?'#ffb347':'rgba(255,255,255,.9)';ctx.fill();
@@ -511,14 +723,14 @@ function loop(){
   if(mode()==='finger')trackFingers();else{tips=[];analyse()}
   draw();requestAnimationFrame(loop);
 }
-function syncMode(){$('sensL').hidden=mode()==='finger';prev=null}
+function syncMode(){prev=null}
 $('mode').onchange=()=>{
   if($('mode').value==='finger'&&!hands){$('mode').value='motion';$('status').textContent='Fingertip tracking is not available here, so any movement plays.'}
   syncMode();
 };
 
 $('start').onclick=async()=>{
-  initAudio();ac.resume();
+  initAudio();ac.resume();if(app==='lab'){labInit();labRun(true)}
   try{
     const stream=await navigator.mediaDevices.getUserMedia({video:{width:640,height:480,facingMode:'user'},audio:false});
     vid.srcObject=stream;await vid.play();running=true;
@@ -540,7 +752,8 @@ cv.addEventListener('pointerdown',e=>{
   const r=cv.getBoundingClientRect(),px=(e.clientX-r.left)/r.width,py=(e.clientY-r.top)/r.height;
   const z=zoneAt(px,py);if(z)strike(z);
 });
-layout();loop();
+window.airDebug={LAB,zones:()=>zones};
+setApp(location.hash==='#drop-lab'?'lab':'pan');loop();
 }
 </script>
 </body>
